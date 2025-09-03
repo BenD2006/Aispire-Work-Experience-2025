@@ -1,0 +1,83 @@
+#!/bin/bash
+set -e
+
+if [ "$(id -u)" -ne 0 ]; then
+  exit 1
+fi
+
+apt-get update >/dev/null 2>&1 || true
+
+tee /usr/local/bin/interface_watcher.sh > /dev/null << 'EOF'
+#!/bin/bash
+LOCK_FILE="/tmp/hotspot_manual_shutdown.lock"
+COOLDOWN_MINUTES=1
+INTERFACES_TO_WATCH="${INTERFACES_TO_WATCH:-dummy0}"
+SERVICE_TO_RUN_ON_FAIL="${SERVICE_TO_RUN_ON_FAIL:-}"
+POLL_INTERVAL="${POLL_INTERVAL:-5}"
+
+while true; do
+    if [ -f "$LOCK_FILE" ]; then
+        if [ -n "$(find "$LOCK_FILE" -mmin +$COOLDOWN_MINUTES -print)" ]; then
+	    rm -f "$LOCK_FILE"
+	else
+            sleep "$POLL_INTERVAL"
+            continue
+        fi
+    fi
+    failure_detected=false
+    for interface in $INTERFACES_TO_WATCH; do
+        if [ ! -d "/sys/class/net/$interface" ] || [ "$(cat /sys/class/net/$interface/operstate)" = "down" ]; then
+            failure_detected=true
+            break
+        fi
+    done
+
+    service_is_active=false
+    if [ -n "$SERVICE_TO_RUN_ON_FAIL" ] && systemctl is-active --quiet "$SERVICE_TO_RUN_ON_FAIL"; then
+        service_is_active=true
+    fi
+    
+    echo "State Check: InterfacesDown=$failure_detected, ServiceActive=$service_is_active"
+
+    if [ "$failure_detected" = true ]; then
+        if [ "$service_is_active" = false ] && [ -n "$SERVICE_TO_RUN_ON_FAIL" ]; then
+            echo "Decision: Starting service."
+            systemctl start "$SERVICE_TO_RUN_ON_FAIL"
+        fi
+    else
+        if [ "$service_is_active" = true ] && [ -n "$SERVICE_TO_RUN_ON_FAIL" ]; then
+            echo "Decision: Stopping service."
+            systemctl stop "$SERVICE_TO_RUN_ON_FAIL"
+        fi
+    fi
+    sleep "$POLL_INTERVAL"
+done
+EOF
+
+chmod +x /usr/local/bin/interface_watcher.sh
+
+tee /etc/systemd/system/interface-watcher.service > /dev/null << 'EOF'
+[Unit]
+Description=Monitors network interfaces and triggers a service on failure
+After=network.target
+[Service]
+ExecStart=/usr/local/bin/interface_watcher.sh
+Restart=always
+User=root
+[Install]
+WantedBy=multi-user.target
+EOF
+
+mkdir -p /etc/systemd/system/interface-watcher.service.d
+
+tee /etc/systemd/system/interface-watcher.service.d/override.conf > /dev/null << 'EOF'
+[Service]
+Environment="INTERFACES_TO_WATCH=dummy0 dummy1 dummy2"
+Environment="SERVICE_TO_RUN_ON_FAIL=hotspot-portal.service"
+Environment="POLL_INTERVAL=5"
+EOF
+
+systemctl daemon-reload
+systemctl restart interface-watcher.service
+
+

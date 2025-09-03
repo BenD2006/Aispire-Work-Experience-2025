@@ -1,0 +1,648 @@
+#!/bin/bash
+
+if [ "$EUID" -ne 0 ]; then
+  exit 1
+fi
+
+# Install Dependencies
+apt-get update -y > /dev/null 2>&1 || true
+apt-get install -y build-essential git hostapd dnsmasq nginx python3-flask python3-gunicorn > /dev/null 2>&1
+
+mkdir -p /opt/hotspot-portal
+BASE_DIR="/opt/hotspot-portal"
+
+# Create Application Files
+
+# Create the Python Flask application file
+tee "$BASE_DIR/portal_app.py" > /dev/null <<'EOF'
+import subprocess
+import sys
+import os
+import re
+import ipaddress
+from flask import Flask, render_template_string, request, Response, redirect
+
+app = Flask(__name__)
+
+HTML_TEMPLATE = """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1.0">
+	<title>Initial Network Provisioning</title>
+	<link rel="preconnect" href="https://fonts.googleapis.com">
+	<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+	<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+	<style>
+		:root {
+			--bg: #0a0a0a;
+			--card-bg: #1a1a1a;
+			--text-primary: #f0f0f0;
+			--text-secondary: #a0a0a0;
+			--border: #333333;
+			--gradient-start: #6a30ff;
+			--gradient-end: #3b82f6;
+			--danger-start: #e53e3e;
+			--danger-end: #c53030;
+		}
+		body {
+			font-family: 'Inter', sans-serif;
+			display: flex;
+			justify-content: center;
+			align-items: center;
+			min-height: 100vh;
+			margin: 0;
+			padding: 80px 20px 20px 20px;
+			background-color: var(--bg);
+			color: var(--text-primary);
+			box-sizing: border-box;
+		}
+		.top-nav {
+			position: fixed;
+			top: 0;
+			left: 0;
+			width: 100%;
+			background-color: var(--card-bg);
+			border-bottom: 1px solid var(--border);
+			display: flex;
+			justify-content: center;
+			padding: 15px 0;
+			z-index: 1000;
+		}
+		.top-nav a {
+			color: var(--text-secondary);
+			text-decoration: none;
+			padding: 10px 20px;
+			font-weight: 500;
+			transition: color 0.2s, background-color 0.2s;
+			border-radius: 8px;
+		}
+		.top-nav a.active, .top-nav a:hover {
+			color: var(--text-primary);
+			background-color: rgba(255, 255, 255, 0.05);
+		}
+		.container {
+			text-align: center;
+			padding: 40px;
+			background-color: var(--card-bg);
+			border-radius: 16px;
+			border: 1px solid var(--border);
+			width: 100%;
+			max-width: 550px;
+			box-shadow: 0 20px 40px rgba(0, 0, 0, 0.3);
+		}
+		h2 {
+			margin-top: 0;
+			margin-bottom: 15px;
+			font-size: 24px;
+			font-weight: 600;
+		}
+        h3 {
+            font-size: 18px;
+            font-weight: 500;
+            color: var(--text-primary);
+            text-align: left;
+            margin-top: 30px;
+            margin-bottom: 20px;
+            padding-bottom: 10px;
+            border-bottom: 1px solid var(--border);
+        }
+		p.subtitle {
+			margin-bottom: 40px;
+			color: var(--text-secondary);
+			font-size: 16px;
+		}
+		form {
+			display: flex;
+			flex-direction: column;
+			gap: 20px;
+		}
+		fieldset {
+			border: none;
+			padding: 0;
+			margin: 0;
+			display: flex;
+			flex-direction: column;
+			gap: 20px;
+		}
+		label {
+			font-weight: 500;
+			text-align: left;
+			font-size: 14px;
+			color: var(--text-secondary);
+		}
+		input {
+			width: 100%;
+			padding: 12px 16px;
+			border: 1px solid var(--border);
+			border-radius: 8px;
+			background-color: var(--bg);
+			color: var(--text-primary);
+			box-sizing: border-box;
+			font-size: 16px;
+			font-family: 'Inter', sans-serif;
+			transition: border-color 0.2s, box-shadow 0.2s;
+		}
+		input:focus {
+			outline: none;
+			border-color: var(--gradient-end);
+			box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.3);
+		}
+		button {
+			width: 100%;
+			padding: 14px;
+			color: white;
+			border: none;
+			border-radius: 8px;
+			font-size: 16px;
+			font-weight: 600;
+			cursor: pointer;
+			background: linear-gradient(90deg, var(--gradient-start), var(--gradient-end));
+			transition: transform 0.2s, box-shadow 0.2s;
+			margin-top: 10px;
+		}
+		button:hover {
+			transform: translateY(-2px);
+			box-shadow: 0 8px 20px rgba(106, 48, 255, 0.25);
+		}
+		.button-danger {
+			background: linear-gradient(90deg, var(--danger-start), var(--danger-end));
+		}
+		.button-danger:hover {
+			 box-shadow: 0 8px 20px rgba(255, 77, 77, 0.25);
+		}
+        .action-group {
+            margin-top: 40px;
+        }
+        .action-group p {
+            font-size: 14px;
+            text-align: left;
+            margin-bottom: 15px;
+        }
+	</style>
+</head>
+<body>
+	<div class="top-nav">
+		<a href="/" class="active">Provisioning</a>
+		<a href="/status">Status</a>
+	</div>
+	<div class="container">
+		<h2>Network Provisioning</h2>
+		<p class="subtitle">Configure the network settings for the device interfaces.</p>
+		<form method="post" action="/submit_static_ips">
+			<h3>Static IP Configuration</h3>
+			<fieldset>
+				<label for="ip1">Interface enp5s0</label>
+				<input id="ip1" name="ip1" required placeholder="e.g. 192.168.1.10">
+				<label for="ip2">Interface enp1s0f0</label>
+				<input id="ip2" name="ip2" required placeholder="e.g. 10.10.0.10">
+				<label for="ip3">Interface enp1s0f1</label>
+				<input id="ip3" name="ip3" required placeholder="e.g. 172.16.0.10">
+				<label for="netmask">Netmask (for all interfaces)</label>
+				<input id="netmask" name="netmask" placeholder="Default: 24 or 255.255.255.0">
+			</fieldset>
+			<button type="submit">Save Static IPs & Netmask</button>
+		</form>
+		<form method="post" action="/submit_interface_config">
+			<h3>Network Details & Finalize</h3>
+			<fieldset>
+				<label for="gateway">Gateway</label>
+				<input id="gateway" name="gateway" placeholder="e.g. 192.168.1.1">
+				<label for="dns">DNS Server</label>
+				<input id="dns" name="dns" placeholder="e.g. 8.8.8.8">
+			</fieldset>
+			<button type="submit">Save Config</button>
+		</form>
+		<div class="action-group">
+            <h3>Device Actions</h3>
+            <form method="post" action="/disable_interfaces">
+                <p>This will bring down the specified network interfaces.</p>
+                <button type="submit" class="button-danger">Disable All Interfaces</button>
+            </form>
+            <form method="post" action="/shutdown_portal" style="margin-top: 15px;">
+                <p>This will stop the hotspot service entirely for 5 minutes.</p>
+                <button type="submit" class="button-danger">Shutdown Hotspot Portal for 5 mins</button>
+            </form>
+        </div>
+	</div>
+</body>
+</html>
+"""
+
+STATUS_PAGE_HTML = """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1.0">
+	<title>Status Page</title>
+	<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+	<style>
+		:root {
+			--bg: #0a0a0a;
+			--card-bg: #1a1a1a;
+			--text-primary: #f0f0f0;
+			--text-secondary: #a0a0a0;
+			--border: #333333;
+		}
+		body {
+			font-family: 'Inter', sans-serif;
+			display: flex;
+			justify-content: center;
+			align-items: center;
+			min-height: 100vh;
+			margin: 0;
+			padding: 80px 20px 20px 20px;
+			background-color: var(--bg);
+			color: var(--text-primary);
+			box-sizing: border-box;
+		}
+		.top-nav {
+			position: fixed;
+			top: 0;
+			left: 0;
+			width: 100%;
+			background-color: var(--card-bg);
+			border-bottom: 1px solid var(--border);
+			display: flex;
+			justify-content: center;
+			padding: 15px 0;
+			z-index: 1000;
+		}
+		.top-nav a {
+			color: var(--text-secondary);
+			text-decoration: none;
+			padding: 10px 20px;
+			font-weight: 500;
+			transition: color 0.2s, background-color 0.2s;
+			border-radius: 8px;
+		}
+		.top-nav a.active, .top-nav a:hover {
+			color: var(--text-primary);
+			background-color: rgba(255, 255, 255, 0.05);
+		}
+		.container {
+			text-align: center;
+			padding: 40px;
+			background-color: var(--card-bg);
+			border-radius: 16px;
+			border: 1px solid var(--border);
+			width: 100%;
+			max-width: 550px;
+		}
+        h2 {
+			margin-top: 0;
+			margin-bottom: 15px;
+			font-size: 24px;
+			font-weight: 600;
+		}
+	</style>
+</head>
+<body>
+	<div class="top-nav">
+		<a href="/">Provisioning</a>
+		<a href="/status" class="active">Status</a>
+	</div>
+	<div class="container">
+		<h2>Status Page</h2>
+		<p>This page is under construction.</p>
+	</div>
+</body>
+</html>
+"""
+
+def get_monitored_interfaces():
+	"""Reads the MONITOR_INTERFACE variable from the systemd drop-in file."""
+	conf_file = "/etc/systemd/system/hotspot-portal.service.d/override.conf"
+	default_interfaces = ['dummy0', 'dummy1', 'dummy2']
+	try:
+		with open(conf_file, 'r') as f:
+			for line in f:
+				match = re.search(r'^\s*Environment="MONITOR_INTERFACE=([^"]+)"', line)
+				if match:
+					return match.group(1).split()
+	except FileNotFoundError:
+		pass
+	return default_interfaces
+
+monitored_interfaces = get_monitored_interfaces()
+
+INTERFACE_MAP = {
+	f'ip{i+1}': name for i, name in enumerate(monitored_interfaces[:3])
+}
+
+def render_result_page(title, content_html):
+	"""A helper function to render all result pages with consistent styling."""
+	return f'''
+		<!DOCTYPE html>
+		<html lang="en">
+		<head>
+			<meta charset="UTF-8">
+			<title>{title}</title>
+			<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+			<style>
+				:root {{
+					--bg: #0a0a0a; --card-bg: #1a1a1a; --text-primary: #f0f0f0;
+					--text-secondary: #a0a0a0; --border: #333333;
+				}}
+				body {{
+					font-family: 'Inter', sans-serif; background-color: var(--bg); color: var(--text-primary);
+					display: flex; justify-content: center; align-items: center; min-height: 100vh;
+					margin: 0; padding: 80px 20px 20px 20px; box-sizing: border-box;
+				}}
+				.top-nav {{
+					position: fixed; top: 0; left: 0; width: 100%; background-color: var(--card-bg);
+					border-bottom: 1px solid var(--border); display: flex; justify-content: center;
+					padding: 15px 0; z-index: 1000;
+				}}
+				.top-nav a {{
+					color: var(--text-secondary); text-decoration: none; padding: 10px 20px;
+					font-weight: 500; transition: color 0.2s, background-color 0.2s; border-radius: 8px;
+				}}
+				.top-nav a.active, .top-nav a:hover {{
+					color: var(--text-primary); background-color: rgba(255, 255, 255, 0.05);
+				}}
+				.container {{
+					text-align: center; padding: 40px; background-color: var(--card-bg);
+					border-radius: 16px; border: 1px solid var(--border); width: 100%;
+					max-width: 600px; box-shadow: 0 20px 40px rgba(0, 0, 0, 0.3);
+				}}
+				h2 {{ font-size: 24px; font-weight: 600; }}
+				ul {{ list-style-type: none; padding-left: 0; text-align: left; }}
+				li {{ margin-bottom: 10px; font-size: 16px; }}
+				a {{ color: #3b82f6; text-decoration: none; font-weight: 500; }}
+				a:hover {{ text-decoration: underline; }}
+			</style>
+		</head>
+		<body>
+			<div class="top-nav">
+				<a href="/">Provisioning</a>
+				<a href="/status">Status</a>
+			</div>
+			<div class="container">
+				<h2>{title}</h2>
+				{content_html}
+				<p style="margin-top: 30px;"><a href="/">Click here to go back</a></p>
+			</div>
+		</body>
+		</html>
+	'''
+
+def normalize_netmask(mask_string):
+	if not mask_string:
+		return None
+	mask_string = mask_string.strip()
+	if mask_string.startswith('/'):
+		mask_string = mask_string[1:]
+	if mask_string.isdigit():
+		prefix = int(mask_string)
+		if 0 <= prefix <= 32:
+			return prefix
+		else:
+			return None
+	try:
+		interface = ipaddress.IPv4Interface(f'0.0.0.0/{mask_string}')
+		return interface.network.prefixlen
+	except (ipaddress.AddressValueError, ipaddress.NetmaskValueError):
+		return None
+
+@app.route('/')
+def portal_page():
+	# This function now dynamically replaces the hardcoded interface names
+	# with the ones read from the configuration file.
+	interfaces = get_monitored_interfaces()
+	# Pad the list with placeholders if fewer than 3 are defined
+	while len(interfaces) < 3:
+		interfaces.append("Not Configured")
+	
+	final_html = HTML_TEMPLATE
+	# Use simple string replacement which is safer than .format() with CSS
+	final_html = final_html.replace('enp5s0', interfaces[0])
+	final_html = final_html.replace('enp1s0f0', interfaces[1])
+	final_html = final_html.replace('enp1s0f1', interfaces[2])
+	
+	return render_template_string(final_html)
+
+@app.route('/status')
+def status_page():
+	return render_template_string(STATUS_PAGE_HTML)
+
+@app.route('/submit_static_ips', methods=['POST'])
+def submit_static_ips():
+	results = []
+	netmask_str = request.form.get('netmask')
+	if not netmask_str:
+		netmask_str = '24'
+	cidr_prefix = normalize_netmask(netmask_str)
+	if cidr_prefix is None:
+		results.append(f"<li style='color: #ff5555;'>Error: Invalid Netmask '{netmask_str}'. No IPs were applied.</li>")
+	else:
+		results.append(f"<li>Using Netmask: /{cidr_prefix}</li>")
+		for form_name, interface_name in INTERFACE_MAP.items():
+			ip_string = request.form.get(form_name)
+			if not ip_string:
+				results.append(f"<li>Skipping {interface_name}: No IP address provided.</li>")
+				continue
+			try:
+				ipaddress.ip_address(ip_string)
+			except ValueError:
+				results.append(f"<li style='color: #ff5555;'>Error for {interface_name}: Invalid IP '{ip_string}'.</li>")
+				continue
+			try:
+				subprocess.run(['ip', 'addr', 'flush', 'dev', interface_name], check=True)
+				add_command = ['ip', 'addr', 'add', f'{ip_string}/{cidr_prefix}', 'dev', interface_name]
+				subprocess.run(add_command, check=True)
+				subprocess.run(['ip', 'link', 'set', interface_name, 'up'], check=True)
+				results.append(f"<li style='color: #50fa7b;'>Success for {interface_name}: Set IP to {ip_string}/{cidr_prefix}.</li>")
+			except subprocess.CalledProcessError as e:
+				results.append(f"<li style='color: #ff5555;'>Error for {interface_name}: {e.stderr.strip()}</li>")
+	result_html = "<ul>" + "".join(results) + "</ul>"
+	return render_result_page("IP & Netmask Results", result_html)
+
+@app.route('/submit_interface_config', methods=['POST'])
+def submit_interface_config():
+	results = []
+	gateway_str = request.form.get('gateway')
+	dns_str = request.form.get('dns')
+
+	# --- Apply Gateway ---
+	if gateway_str:
+		try:
+			ipaddress.ip_address(gateway_str) # Validate IP format
+			# Delete existing default route first to avoid conflicts
+			subprocess.run(['ip', 'route', 'del', 'default'], stderr=subprocess.DEVNULL)
+			# Add the new default route
+			proc = subprocess.run(['ip', 'route', 'add', 'default', 'via', gateway_str], capture_output=True, text=True)
+			if proc.returncode == 0:
+				results.append(f"<li style='color: #50fa7b;'>Success: Default gateway set to {gateway_str}.</li>")
+			else:
+				results.append(f"<li style='color: #ff5555;'>Error setting gateway: {proc.stderr.strip()}</li>")
+		except ValueError:
+			results.append(f"<li style='color: #ff5555;'>Error: Invalid Gateway IP '{gateway_str}'.</li>")
+
+	# --- Apply DNS ---
+	if dns_str:
+		try:
+			ipaddress.ip_address(dns_str) # Validate IP format
+			# Overwrite /etc/resolv.conf
+			with open("/etc/resolv.conf", "w") as f:
+				f.write(f"nameserver {dns_str}\n")
+			results.append(f"<li style='color: #50fa7b;'>Success: DNS server set to {dns_str}.</li>")
+		except ValueError:
+			results.append(f"<li style='color: #ff5555;'>Error: Invalid DNS Server IP '{dns_str}'.</li>")
+		except Exception as e:
+			results.append(f"<li style='color: #ff5555;'>Error writing to /etc/resolv.conf: {e}</li>")
+
+	result_html = "<ul>" + "".join(results) + "</ul>"
+	return render_result_page("Final Configuration Results", result_html)
+
+@app.route('/disable_interfaces', methods=['POST'])
+def disable_interfaces():
+	results = []
+	for interface_name in INTERFACE_MAP.values():
+		try:
+			subprocess.run(['ip', 'link', 'set', interface_name, 'down'], check=True)
+			results.append(f"<li style='color: #50fa7b;'>Success: Interface {interface_name} disabled.</li>")
+		except subprocess.CalledProcessError as e:
+			results.append(f"<li style='color: #ff5555;'>Error disabling {interface_name}: {e.stderr.strip()}</li>")
+	result_html = "<ul>" + "".join(results) + "</ul>"
+	return render_result_page("Disable Interfaces Results", result_html)
+
+@app.route('/shutdown_portal', methods=['POST'])
+def shutdown_portal():
+	try:
+		subprocess.run(['touch', '/tmp/hotspot_manual_shutdown.lock'])
+		subprocess.run(['systemctl', 'stop', 'hotspot-portal.service'])
+		return render_result_page("Portal Shutdown", "<p>The hotspot portal service has been stopped.</p>")
+	except Exception as e:
+		return render_result_page("Error", f"<p>Could not stop hotspot service: {e}</p>")
+
+@app.route('/<path:path>')
+def catch_all(path):
+	return portal_page()
+EOF
+
+# Create the start script
+tee "$BASE_DIR/start_portal.sh" > /dev/null <<'EOF'
+#!/bin/bash
+BASE_DIR="/opt/hotspot-portal"
+NGINX_CONF="/etc/nginx/sites-available/nginx_portal.conf"
+SSL_CERT="/etc/nginx/ssl/portal.crt"
+
+tee "$BASE_DIR/hostapd.conf" > /dev/null <<EOG
+interface=$WIFI_INTERFACE
+driver=nl80211
+ssid=$PORTAL_SSID
+hw_mode=g
+channel=7
+wpa=2
+wpa_passphrase=$PORTAL_PASSWORD
+wpa_key_mgmt=WPA-PSK
+rsn_pairwise=CCMP
+EOG
+
+
+tee "$BASE_DIR/dnsmasq.conf" > /dev/null <<EOG
+interface=$WIFI_INTERFACE
+dhcp-range=192.168.42.10,192.168.42.50,255.255.255.0,12h
+dhcp-option=option:router,192.168.42.1
+address=/#/192.168.42.1
+EOG
+
+if [ ! -f "$SSL_CERT" ]; then
+	mkdir -p /etc/nginx/ssl
+	openssl req -x509 -nodes -days 365 -newkey rsa:2048 -keyout /etc/nginx/ssl/portal.key -out "$SSL_CERT" -subj "/C=GB/ST=London/L=London/O=Global Security/OU=IT Department/CN=example.com"
+fi
+if [ ! -f "$NGINX_CONF" ]; then
+	tee "$NGINX_CONF" > /dev/null <<'EON'
+	server {
+	 	listen 80 default_server;
+		listen [::]:80 default_server;
+		return 302 https://$host$request_uri;
+	}
+	server {
+    		listen 443 ssl default_server;
+    		listen [::]:443 ssl default_server;
+		ssl_certificate /etc/nginx/ssl/portal.crt;
+		ssl_certificate_key /etc/nginx/ssl/portal.key;
+		ssl_protocols TLSv1.2 TLSv1.3;
+	 	location / {
+	        	proxy_pass http://127.0.0.1:5000;
+	        	proxy_set_header Host $host;
+	        	proxy_set_header X-Real-IP $remote_addr;
+	        	proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+	        	proxy_set_header X-Forwarded-Proto $scheme;
+			}
+	}
+EON
+	ln -sf "$NGINX_CONF" /etc/nginx/sites-enabled/
+	rm -f /etc/nginx/sites-enabled/default
+fi
+systemctl stop NetworkManager > /dev/null 2>&1 || true
+pkill hostapd
+pkill dnsmasq
+systemctl stop nginx
+ip addr flush dev $WIFI_INTERFACE
+ip addr add 192.168.42.1/24 dev $WIFI_INTERFACE
+sysctl -w net.ipv4.ip_forward=1
+iptables -t nat -A POSTROUTING -o $INTERNET_INTERFACE -j MASQUERADE
+iptables -A FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+iptables -A FORWARD -i $WIFI_INTERFACE -o $INTERNET_INTERFACE -j ACCEPT
+hostapd "$BASE_DIR/hostapd.conf" -B
+dnsmasq -C "$BASE_DIR/dnsmasq.conf"
+systemctl start nginx
+gunicorn3 --bind 0.0.0.0:5000 --chdir "$BASE_DIR" portal_app:app
+EOF
+
+# Create the stop script
+tee "$BASE_DIR/stop_portal.sh" > /dev/null <<'EOF'
+#!/bin/bash
+if [ -f /etc/systemd/system/hotspot-portal.service.d/override.conf ]; then
+	source /etc/systemd/system/hotspot-portal.service.d/override.conf
+fi
+pkill -f gunicorn3
+pkill -f portal_app.py
+pkill hostapd
+pkill dnsmasq
+systemctl stop nginx
+iptables -F
+iptables -t nat -F
+ip addr flush dev ${WIFI_INTERFACE:-wlp2s0}
+sysctl -w net.ipv4.ip_forward=0
+EOF
+
+# Creation of the systemd Service and Drop-in Files
+tee "/etc/systemd/system/hotspot-portal.service" > /dev/null <<'EOF'
+[Unit]
+Description=Captive Portal Hotspot Service
+Wants=network.target
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/hotspot-portal
+ExecStart=/bin/bash /opt/hotspot-portal/start_portal.sh
+ExecStop=/bin/bash /opt/hotspot-portal/stop_portal.sh
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+mkdir -p /etc/systemd/system/hotspot-portal.service.d/
+tee "/etc/systemd/system/hotspot-portal.service.d/override.conf" > /dev/null <<'EOF'
+[Service]
+Environment="PORTAL_SSID=AispireWiFiSetup"
+Environment="PORTAL_PASSWORD=password"
+Environment="WIFI_INTERFACE=wlp2s0"
+Environment="INTERNET_INTERFACE=eth0"
+Environment="MONITOR_INTERFACE=dummy0 dummy1 dummy2"
+EOF
+
+# Finalisation of Setup
+chmod +x "$BASE_DIR/start_portal.sh"
+chmod +x "$BASE_DIR/stop_portal.sh"
+systemctl daemon-reload
